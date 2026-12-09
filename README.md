@@ -1,27 +1,30 @@
 # AERO-SWARM
 
-AERO-SWARM is a local web application for simulating and comparing UAV swarms. It combines a FastAPI backend, a Python simulation engine, and a browser-based Three.js interface for live simulation, benchmarks, analytics, and optimization.
+### UAV Swarm Simulation & Research Platform
 
-> **Research software only:** this is a simplified software simulation. It does not control real aircraft and is not flight-control, operational-safety, or certification software.
+AERO-SWARM is a browser-based environment for simulating and comparing UAV swarm configurations. A Python simulation engine and FastAPI service power a live Three.js interface, with REST and WebSocket APIs for experiments, benchmarking, and analysis.
 
-## Features
+> **Research prototype — not flight software.** The simulator uses simplified models and is not designed to control real aircraft, support operational decisions, or demonstrate flight safety.
 
-- Compare baseline and tuned swarm configurations in a live dual-arena view.
-- Stream simulation updates over WebSockets and access the backend through REST APIs.
-- Run batch benchmarks and inspect experiment and analytics results.
-- Explore grid-search, Bayesian-style, and ablation optimization endpoints.
+## What you can do
 
-## Requirements
+- Compare baseline and tuned swarm configurations side by side in the dual-arena interface.
+- Run interactive simulations and receive live state updates over WebSockets.
+- Explore simulation configurations, experiment history, metrics, and analytics.
+- Run batch benchmarks and compare swarm performance.
+- Evaluate parameter choices with grid search, Bayesian-style search, and ablation analysis.
 
-- Python 3.10 or newer
-- A modern browser with WebGL enabled
-- Internet access for the Three.js library loaded by the web interface
+## Technology
 
-The frontend is served as static HTML; Node.js and npm are not required.
+- **Backend:** Python, FastAPI, Pydantic, NumPy, Uvicorn
+- **Frontend:** static HTML and JavaScript with Three.js
+- **Tests:** Python `unittest`
 
-## Run locally
+Node.js and npm are not needed to run the application. The browser loads Three.js from a CDN, so an internet connection is required when opening the interface.
 
-### Windows PowerShell
+## Quick start
+
+### Windows (PowerShell)
 
 ```powershell
 py -3.11 -m venv .venv
@@ -40,35 +43,45 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-Open [http://localhost:8000](http://localhost:8000) or [http://localhost:8000/dual-arena](http://localhost:8000/dual-arena). Set the `PORT` environment variable before starting `main.py` to use a different port.
+Then open [http://localhost:8000](http://localhost:8000). The dual-arena screen is also available at [http://localhost:8000/dual-arena](http://localhost:8000/dual-arena). The app uses port `8000` by default; set the `PORT` environment variable to use another port.
 
-## API and tests
+## API
 
-- Interactive API documentation: `http://localhost:8000/docs`
-- Health check: `http://localhost:8000/api/health`
-- Live simulation WebSocket: `/ws/simulation`
-- Batch benchmark: `POST /api/benchmark/batch`
+FastAPI's interactive API reference is available at [http://localhost:8000/docs](http://localhost:8000/docs) while the app is running.
 
-Run the Python tests from the project root:
+| Route | Purpose |
+| --- | --- |
+| `GET /api/health` | Service health check |
+| `POST /api/simulation/run` | Run a simulation |
+| `GET /api/simulation/configs/baseline` | Read the baseline configuration |
+| `GET /api/simulation/configs/tuned` | Read the tuned configuration |
+| `POST /api/benchmark/batch` | Start a batch benchmark |
+| `WS /ws/simulation` | Stream and control a live simulation |
+
+## Tests
+
+From the project root, run:
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-## Project layout
+The tests cover simulation behavior, optimization, metrics, and stress scenarios.
 
-| Path | Purpose |
-| --- | --- |
-| `main.py` | FastAPI application entry point and static UI routes |
-| `web/` | Browser interface |
-| `uav_platform/` | Simulation engine, API routes, metrics, and optimization |
-| `data/` | Experiment records and stored benchmark/calibration artifacts |
-| `scripts/` | Standalone Monte Carlo campaign runner |
-| `tests/` | Python unit tests |
-| `requirements.txt` | Python dependencies |
+## Project structure
 
-The local file `data/euroc_mav_telemetry.csv` is excluded from Git until its provenance and redistribution license are verified. Other checked-in data files are stored project artifacts; they are not all inputs to the live simulation.
+```text
+main.py                 FastAPI entry point and web routes
+web/                    Browser interface
+uav_platform/            Simulation engine, APIs, metrics, and optimization
+data/                   Experiment records and stored result artifacts
+scripts/                Standalone Monte Carlo campaign runner
+tests/                  Python unit tests
+requirements.txt        Python dependencies
+```
+
+Some checked-in JSON and CSV files are historical or reference artifacts, not necessarily inputs to a live run. `data/euroc_mav_telemetry.csv` is intentionally excluded from Git until its provenance and redistribution license are verified.
 
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).
