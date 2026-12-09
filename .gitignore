@@ -1,0 +1,29 @@
+# Python environments and generated files
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node.js dependencies and deployment cache
+node_modules/
+.vercel/
+
+# Local environment variables
+.env
+.env.*
+!.env.example
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local archive and telemetry whose redistribution license is unverified
+/UAV-main-project.zip
+/data/euroc_mav_telemetry.csv
