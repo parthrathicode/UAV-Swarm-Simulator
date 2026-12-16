@@ -7,7 +7,7 @@ import copy
 import math
 import random
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -59,6 +59,8 @@ class SimulationState:
     coverage_pct: float = 0.0
     collisions: int = 0
     alive_uavs: int = 0
+    wind: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    coverage_grid: Optional[np.ndarray] = None
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +110,8 @@ class SimulationRunner:
 
         # --- UAVs ---
         self._uavs: List[UAVState] = self._init_uavs()
-        self._dynamics = UAVDynamics(config.params)
+        self._dynamics = UAVDynamics(config.params, seed=config.seed + 5000)
+        self._dynamics.noise_scale = float(config.stress.get("sensor_noise_multiplier", 1.0))
 
         # --- Sensors (per UAV) ---
         fusion_gain = config.params.get("sensor_fusion_gain", 0.22)
@@ -209,7 +212,12 @@ class SimulationRunner:
         # (weather object recalculates on each wind_at(t) call)
 
         # 2. Update connectivity with packet loss stress
-        extra_loss = float(stress.get("packet_loss_extra_pct", stress.get("packet_loss_extra", 0.0)))
+        # The graph reads values up to 1 as a fraction, so a percentage is converted
+        # first: otherwise 1 % would be taken as total loss.
+        if "packet_loss_extra_pct" in stress:
+            extra_loss = float(stress["packet_loss_extra_pct"]) / 100.0
+        else:
+            extra_loss = float(stress.get("packet_loss_extra", 0.0))
         # Apply any active outages
         for oid in stress.get("outage_uav_ids", []):
             self._comm_graph.simulate_outage(oid)
@@ -220,6 +228,8 @@ class SimulationRunner:
         self._assignments = self._allocator.assign(
             self._uavs, self._pois, self._comm_graph, params
         )
+        for uav in self._uavs:
+            uav.task_id = self._assignments.get(uav.uav_id, -1)
 
         # 4. Step UAV dynamics
         motor_fail_prob = stress.get("motor_failure_prob", 0.0)
@@ -375,7 +385,33 @@ class SimulationRunner:
             coverage_pct=self._coverage.coverage_pct(),
             collisions=self._collision_count,
             alive_uavs=sum(1 for u in self._uavs if u.alive),
+            wind=self._weather.wind_at(t),
+            coverage_grid=self._coverage._grid.copy(),
         )
+
+    def describe_world(self) -> dict:
+        """Static scene description, so a display can draw what is simulated."""
+        return {
+            "seed": self.cfg.seed,
+            "arena_size_m": ARENA_SIZE,
+            "coverage_cells": self._coverage.n_cells,
+            "coverage_cell_m": self._coverage.cell_size_m,
+            "radio_range_m": self._comm_graph.radio_range_m,
+            "camera_fov_deg": [CAMERA_HFOV, CAMERA_VFOV],
+            "wind_mean": [round(w, 3) for w in (self._weather.wx, self._weather.wy, self._weather.wz)],
+            "obstacles": [
+                {"x": round(o.x, 2), "y": round(o.y, 2), "r": round(o.r, 2), "h": round(o.h, 2)}
+                for o in self._obstacles.obstacles
+            ],
+            "pois": [
+                {"id": p.id, "x": round(p.x, 2), "y": round(p.y, 2), "priority": p.priority}
+                for p in self._pois
+            ],
+            "uavs": [
+                {"id": u.uav_id, "x": round(u.x, 2), "y": round(u.y, 2), "z": round(u.z, 2), "yaw": round(u.yaw, 3)}
+                for u in self._uavs
+            ],
+        }
 
     def apply_runtime_settings(self, settings: dict) -> None:
         """Apply live stress-control changes from the running dashboard."""
@@ -390,6 +426,7 @@ class SimulationRunner:
             gps_dropout_prob=gps_dropout,
             forced_failure_uav_ids=failures,
         )
+        self._dynamics.noise_scale = noise_multiplier
         for sensor in self._imus.values():
             sensor.noise_sigma = 0.1 * noise_multiplier
         for sensor in self._gps_sensors.values():
@@ -409,11 +446,16 @@ class SimulationRunner:
         snapshot_interval = max(1, int(round(0.5 / DT)))  # one snapshot every 0.5 simulated seconds
         tick = 0
         total_ticks = int(round(self.cfg.duration_s / DT))
+        pending_events: List[dict] = []
 
         while tick < total_ticks:
             state = self.step()
             tick += 1
+            # A snapshot reports every event since the previous snapshot.
+            pending_events.extend(state.events)
             if tick % snapshot_interval == 0:
+                state.events = pending_events
+                pending_events = []
                 if tick == total_ticks and state.t < self.cfg.duration_s:
                     state = copy.deepcopy(state)
                     state.t = self.cfg.duration_s

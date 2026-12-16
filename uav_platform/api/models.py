@@ -44,6 +44,9 @@ class UAVTelemetry(BaseModel):
     gps_ok: bool
     task_id: Optional[int] = None
     comm_links: List[int] = Field(default_factory=list)
+    pitch: float = 0.0
+    roll: float = 0.0
+    returning_home: bool = False
 
 class SimulationFrame(BaseModel):
     t: float
@@ -56,6 +59,8 @@ class SimulationFrame(BaseModel):
     avg_latency_ms: float
     comm_graph: Dict[str, Any] = Field(default_factory=lambda: {"links": []})
     events: List[Dict[str, Any]] = Field(default_factory=list)
+    wind: List[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    coverage_bits: str = Field("", description="Base64 bitmap of surveyed cells, row-major from (-x, -y), least significant bit first")
 
 class MetricsResult(BaseModel):
     duration_s: float
@@ -93,6 +98,7 @@ class GridSearchRequest(BaseModel):
     neighbour_counts: List[int] = [2, 4, 8]
     safety_margins: List[float] = [1.0, 2.8]
     sensor_fusion_gains: List[float] = [0.22, 1.0]
+    failsafe_thresholds: List[float] = [5.0, 15.0, 25.0]
     n_uavs: int = 10
     duration_s: float = 30.0
     seed: int = 42

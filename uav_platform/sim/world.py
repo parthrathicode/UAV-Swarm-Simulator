@@ -20,6 +20,9 @@ class Terrain:
     full grid.
     """
 
+    # Sum of the sine amplitudes below: no point of the terrain is higher.
+    MAX_ELEVATION = 4.0
+
     def elevation(self, x: float, y: float) -> float:
         """Return terrain height (m) at world position (x, y)."""
         return (
@@ -41,6 +44,9 @@ class Terrain:
         """
         x1, y1, z1 = p1
         x2, y2, z2 = p2
+        # Both ends above the highest terrain: every sample clears it.
+        if min(z1, z2) > self.MAX_ELEVATION:
+            return True
         for i in range(samples + 1):
             t = i / samples
             xc = x1 + t * (x2 - x1)

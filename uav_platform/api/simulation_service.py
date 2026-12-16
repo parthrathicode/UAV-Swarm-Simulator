@@ -3,9 +3,12 @@ simulation_service.py — Orchestrates single/batch simulations, frame serializa
 and WebSocket frame generation.
 """
 import asyncio
+import base64
 import threading
 import time
 from typing import List, Dict, Any, Tuple, AsyncIterator, Callable
+import numpy as np
+
 from uav_platform.sim.runner import SimulationConfig, SimulationRunner, SimulationState
 from uav_platform.api.models import SimulationRequest, SimulationFrame, UAVTelemetry, MetricsResult, ResearchParams, StressConfig
 from uav_platform.api.metrics import compute_scalability_index, compute_robustness_index
@@ -37,6 +40,13 @@ class SimulationService:
         return dict(TUNED_PARAMS)
 
     @staticmethod
+    def describe_world(req: SimulationRequest) -> Dict[str, Any]:
+        """Static scene for a request: obstacles, targets, wind and start positions."""
+        return SimulationRunner(SimulationConfig(
+            seed=req.seed, duration_s=req.duration_s, n_uavs=req.n_uavs, n_pois=req.n_pois
+        )).describe_world()
+
+    @staticmethod
     def convert_state_to_frame(state: SimulationState) -> SimulationFrame:
         uav_telemetries = []
         for u in state.uavs:
@@ -53,8 +63,11 @@ class SimulationService:
                 alive=bool(u.alive),
                 role=str(getattr(u, "role", "survey")),
                 gps_ok=bool(getattr(u, "gps_ok", True)),
-                task_id=getattr(u, "assigned_poi_id", None),
-                comm_links=list(getattr(u, "comm_links", []))
+                task_id=int(u.task_id) if u.alive and u.task_id >= 0 else None,
+                comm_links=list(getattr(u, "comm_links", [])),
+                pitch=round(float(u.pitch), 3),
+                roll=round(float(u.roll), 3),
+                returning_home=bool(u.returning_home)
             ))
 
         poi_dicts = []
@@ -83,7 +96,12 @@ class SimulationService:
                  "active": bool(link.active), "packet_loss_pct": round(float(link.packet_loss_pct), 2)}
                 for link in (state.comm_graph._links.values() if state.comm_graph else [])
             ]},
-            events=list(state.events)
+            events=list(state.events),
+            wind=[round(float(w), 2) for w in state.wind],
+            coverage_bits=(
+                base64.b64encode(np.packbits(state.coverage_grid, bitorder="little").tobytes()).decode("ascii")
+                if state.coverage_grid is not None else ""
+            )
         )
 
     @classmethod
@@ -103,7 +121,9 @@ class SimulationService:
         )
 
         runner = SimulationRunner(sim_cfg)
-        raw_states = runner.run()
+        # Convert as the run advances: the link graph is shared and rebuilt every tick.
+        frames: List[SimulationFrame] = []
+        runner.run(lambda state, _progress: frames.append(cls.convert_state_to_frame(state)))
         raw_metrics = runner.get_metrics()
 
         # Compute research indices
@@ -129,8 +149,6 @@ class SimulationService:
             params=params_dict,
             stress=stress_dict
         )
-
-        frames = [cls.convert_state_to_frame(s) for s in raw_states]
 
         # Save to database
         record = {
@@ -173,6 +191,7 @@ class SimulationService:
             tick = 0
             next_tick_at = time.monotonic()
             runtime_version = -1
+            pending_events: List[dict] = []
             while not stop_signal.is_set():
                 if pause_signal.is_set():
                     stop_signal.wait(0.05)
@@ -189,13 +208,17 @@ class SimulationService:
                         settings = dict(runtime_controls["values"])
                     if version != runtime_version:
                         runner.apply_runtime_settings(settings)
+                        tick_seconds = 0.1 / max(0.25, min(4.0, float(settings.get("time_scale", 1.0))))
+                        next_tick_at = time.monotonic()
                         runtime_version = version
                 state = runner.step()
+                pending_events.extend(state.events)
                 tick += 1
                 next_tick_at += tick_seconds
                 if tick % snapshot_ticks == 0:
                     window = max(1.0, float(req.duration_s))
                     progress = (state.t % window) / window
+                    state.events, pending_events = pending_events, []
                     on_frame(cls.convert_state_to_frame(state), progress)
         else:
             runner.run(lambda state, progress: on_frame(cls.convert_state_to_frame(state), progress))

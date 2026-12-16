@@ -76,9 +76,11 @@ class UAVDynamics:
         - failsafe_threshold_pct : float  5-30
     """
 
-    def __init__(self, params: dict) -> None:
+    def __init__(self, params: dict, seed: Optional[int] = None) -> None:
         self.params = params
-        self._rng = random.Random()
+        self._rng = random.Random(seed)
+        # Live IMU noise multiplier: 1.0 is the nominal sensor.
+        self.noise_scale = 1.0
 
     # ------------------------------------------------------------------
     # Public API
@@ -200,17 +202,17 @@ class UAVDynamics:
         # --- Sensor noise on position (fusion_gain effect) -------------
         if fusion_gain >= 0.8:
             # Raw / noisy mode
-            state.x += self._rng.gauss(0.0, 0.3)
-            state.y += self._rng.gauss(0.0, 0.3)
-            state.z += self._rng.gauss(0.0, 0.3)
+            state.x += self._rng.gauss(0.0, 0.3 * self.noise_scale)
+            state.y += self._rng.gauss(0.0, 0.3 * self.noise_scale)
+            state.z += self._rng.gauss(0.0, 0.3 * self.noise_scale)
         elif fusion_gain <= 0.3:
             # EKF-smoothed
-            state.x += self._rng.gauss(0.0, 0.05)
-            state.y += self._rng.gauss(0.0, 0.05)
-            state.z += self._rng.gauss(0.0, 0.05)
+            state.x += self._rng.gauss(0.0, 0.05 * self.noise_scale)
+            state.y += self._rng.gauss(0.0, 0.05 * self.noise_scale)
+            state.z += self._rng.gauss(0.0, 0.05 * self.noise_scale)
         else:
             # Intermediate regime
-            sigma = 0.05 + (fusion_gain - 0.3) / 0.5 * (0.3 - 0.05)
+            sigma = (0.05 + (fusion_gain - 0.3) / 0.5 * (0.3 - 0.05)) * self.noise_scale
             state.x += self._rng.gauss(0.0, sigma)
             state.y += self._rng.gauss(0.0, sigma)
             state.z += self._rng.gauss(0.0, sigma)

@@ -5,6 +5,7 @@ Hosts REST APIs, WebSocket live simulation streaming, and static frontend assets
 import asyncio
 from contextlib import suppress
 import json
+import mimetypes
 import os
 import sys
 import threading
@@ -28,6 +29,10 @@ from uav_platform.api.simulation_service import SimulationService
 from uav_platform.api.models import SimulationRequest, ResearchParams
 from uav_platform.experiments.batch_runner import run_30_trial_benchmark
 
+# Windows can map .js to text/plain in its registry, and browsers refuse to run
+# ES modules served that way.
+mimetypes.add_type("text/javascript", ".js")
+
 _benchmark_lock = threading.Lock()
 _benchmark_status = {"state": "idle", "completed": 0, "total": 0, "swarm_size": None, "trial": 0, "error": None}
 
@@ -44,6 +49,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def revalidate_frontend(request, call_next):
+    """Make browsers check for updated frontend files instead of guessing."""
+    response = await call_next(request)
+    if request.url.path in ("/", "/dual-arena") or request.url.path.startswith(("/static/", "/assets/")):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 # Register REST Routers
 app.include_router(sim_router)
@@ -133,13 +146,12 @@ async def simulation_websocket(websocket: WebSocket):
         if not stop_event.is_set():
             await websocket.send_json({"type":"completed", "experiment_id":exp_id, "metrics":metrics.model_dump()})
 
-    async def run_comparison(req, continuous=True):
+    async def run_comparison(req, continuous=True, custom_params=None):
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue()
         pending = {"baseline":{}, "tuned":{}}
         pair_lock = threading.Lock()
-        def make_runner(run_req):
-            name = run_req.config_name
+        def make_runner(run_req, name):
             def on_frame(frame, progress):
                 frame_index = max(1, int(round(frame.t * 2)))
                 other = "tuned" if name == "baseline" else "baseline"
@@ -167,8 +179,15 @@ async def simulation_websocket(websocket: WebSocket):
             )
         b_req=req.model_copy(deep=True); b_req.config_name="baseline"; b_req.params=ResearchParams(**SimulationService.get_baseline_params())
         t_req=req.model_copy(deep=True); t_req.config_name="tuned"; t_req.params=ResearchParams(**SimulationService.get_tuned_params())
-        b_task=asyncio.create_task(asyncio.to_thread(*make_runner(b_req)))
-        t_task=asyncio.create_task(asyncio.to_thread(*make_runner(t_req)))
+        if custom_params is not None and custom_params != t_req.params:
+            # Arena B runs the caller's parameters. Stored as "custom" so these runs
+            # never mix into the statistics of the published tuned configuration.
+            t_req.params=custom_params; t_req.config_name="custom"
+        await websocket.send_json({"type":"world", "world":SimulationService.describe_world(req),
+                                   "params":{"baseline":b_req.params.model_dump(),"tuned":t_req.params.model_dump()},
+                                   "config_names":{"baseline":"baseline","tuned":t_req.config_name}})
+        b_task=asyncio.create_task(asyncio.to_thread(*make_runner(b_req, "baseline")))
+        t_task=asyncio.create_task(asyncio.to_thread(*make_runner(t_req, "tuned")))
         frame_count = max(1, int(round(req.duration_s * 2)))
         next_index = 1
         waiting_pairs = {}
@@ -229,7 +248,8 @@ async def simulation_websocket(websocket: WebSocket):
                     values = runtime_controls["values"]
                     for key, low, high in (("sensor_noise_multiplier", 0.0, 3.0),
                                            ("packet_loss_extra_pct", 0.0, 60.0),
-                                           ("gps_dropout_prob", 0.0, 1.0)):
+                                           ("gps_dropout_prob", 0.0, 1.0),
+                                           ("time_scale", 0.25, 4.0)):
                         if key in incoming:
                             values[key] = max(low, min(high, float(incoming[key])))
                     if "forced_failure_uav_ids" in incoming:
@@ -247,13 +267,19 @@ async def simulation_websocket(websocket: WebSocket):
                         pass
                 running_task = None
             elif action=="start":
+                try:
+                    req=SimulationRequest(**data.get("config",{}))
+                    custom_params=ResearchParams(**data["tuned_params"]) if data.get("tuned_params") else None
+                    time_scale=max(0.25, min(4.0, float(data.get("time_scale",1.0))))
+                except (TypeError, ValueError) as exc:
+                    await websocket.send_json({"type":"error","message":f"Invalid mission settings: {exc}"})
+                    continue
                 stop_event=asyncio.Event(); pause_event.clear()
                 worker_stop_signal=threading.Event(); worker_pause_signal=threading.Event()
-                req=SimulationRequest(**data.get("config",{}))
                 with runtime_controls["lock"]:
-                    runtime_controls["values"] = req.stress.model_dump()
+                    runtime_controls["values"] = {**req.stress.model_dump(), "time_scale": time_scale}
                     runtime_controls["version"] += 1
-                running_task=asyncio.create_task(run_comparison(req, data.get("continuous",False)) if data.get("compare",False) else run_single(req))
+                running_task=asyncio.create_task(run_comparison(req, data.get("continuous",False), custom_params) if data.get("compare",False) else run_single(req))
     except WebSocketDisconnect:
         stop_event.set()
         worker_pause_signal.clear()

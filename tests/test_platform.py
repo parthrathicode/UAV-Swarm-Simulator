@@ -19,9 +19,16 @@ Validates:
   9. One-Parameter-At-A-Time Ablation Study.
   10. Autonomous Failover and Task Reallocation.
   11. Swarm Size Scalability (N in [5, 10, 25, 50]).
+  12. Engine contracts behind the interface: reproducible seeds, the published
+      world, the coverage bitmap, complete event delivery, stress units.
+  13. Live WebSocket missions, custom parameters, error replies and storage.
 """
 
+import base64
 import math
+import os
+import tempfile
+import threading
 import unittest
 import numpy as np
 
@@ -31,7 +38,7 @@ from uav_platform.sim.sensors import GPSSensor, IMUSensor
 from uav_platform.sim.world import WeatherModel, ObstacleField, Terrain
 from uav_platform.sim.connectivity import ConnectivityGraph
 from uav_platform.api.metrics import compute_scalability_index, compute_robustness_index, compute_improvement
-from uav_platform.api.simulation_service import BASELINE_PARAMS, TUNED_PARAMS
+from uav_platform.api.simulation_service import BASELINE_PARAMS, TUNED_PARAMS, SimulationService
 from uav_platform.experiments.optimization import (
     evaluate_parameters,
     run_grid_search,
@@ -293,6 +300,148 @@ class TestUAVPlatformAudit(unittest.TestCase):
         self.assertGreaterEqual(m["failed_uavs"], 1)
         # Verify that remaining alive UAVs continued or finished survey assignments
         self.assertGreaterEqual(m["alive_uavs"] + m["failed_uavs"], 5)
+
+
+def _positions(seed=7, **stress):
+    runner = SimulationRunner(SimulationConfig(seed=seed, duration_s=10.0, n_uavs=6, n_pois=5, stress=stress))
+    for _ in range(60):
+        state = runner.step()
+    return np.array([[u.x, u.y, u.z] for u in state.uavs]), state
+
+
+class TestEngineContracts(unittest.TestCase):
+    """Guarantees the interface relies on when it draws and replays a mission."""
+
+    def test_same_seed_reproduces_the_same_flight(self):
+        np.testing.assert_array_equal(_positions(7)[0], _positions(7)[0])
+        self.assertFalse(np.array_equal(_positions(7)[0], _positions(8)[0]))
+
+    def test_published_world_is_the_world_that_is_flown(self):
+        cfg = SimulationConfig(seed=11, duration_s=10.0, n_uavs=8, n_pois=6)
+        world = SimulationRunner(cfg).describe_world()
+        state = SimulationRunner(cfg).step()
+        self.assertEqual(len(world["obstacles"]), 12)
+        self.assertEqual(len(world["pois"]), 6)
+        for published, flown in zip(world["pois"], state.pois):
+            self.assertAlmostEqual(published["x"], flown.x, places=1)
+            self.assertAlmostEqual(published["y"], flown.y, places=1)
+
+    def test_coverage_bitmap_matches_reported_coverage(self):
+        _, state = _positions(5)
+        frame = SimulationService.convert_state_to_frame(state)
+        bits = np.unpackbits(np.frombuffer(base64.b64decode(frame.coverage_bits), np.uint8), bitorder="little")
+        cells = state.coverage_grid.size
+        self.assertGreater(bits.sum(), 0)
+        self.assertEqual(int(bits[:cells].sum()), int(np.count_nonzero(state.coverage_grid)))
+        self.assertAlmostEqual(100.0 * bits[:cells].sum() / cells, frame.coverage_pct, delta=0.1)
+
+    def test_snapshots_carry_every_event(self):
+        cfg = dict(seed=3, duration_s=20.0, n_uavs=20, n_pois=8)
+        stepped = SimulationRunner(SimulationConfig(**cfg))
+        every = [e for _ in range(200) for e in list(stepped.step().events)]
+        delivered = [e for state in SimulationRunner(SimulationConfig(**cfg)).run() for e in state.events]
+        self.assertGreater(len(every), 0)
+        self.assertEqual(len(delivered), len(every))
+
+    def test_imu_noise_multiplier_changes_the_flight(self):
+        calm, normal, rough = (_positions(7, sensor_noise_multiplier=m)[0] for m in (0.0, 1.0, 3.0))
+        self.assertFalse(np.allclose(calm, normal))
+        self.assertFalse(np.allclose(normal, rough))
+
+    def test_packet_loss_is_read_as_a_percentage(self):
+        """One percent must be a small effect, not the total blackout it once was."""
+        ratio = {}
+        for pct in (0.0, 1.0, 40.0):
+            runner = SimulationRunner(SimulationConfig(
+                seed=7, duration_s=5.0, n_uavs=8, n_pois=5, stress={"packet_loss_extra_pct": pct}))
+            runner.run()
+            ratio[pct] = runner.get_metrics()["packet_delivery_ratio"]
+        self.assertGreater(ratio[1.0], 0.9 * ratio[0.0] - 0.02)
+        self.assertLess(ratio[40.0], ratio[1.0])
+
+
+class TestLiveService(unittest.TestCase):
+    """HTTP and WebSocket behaviour, against a temporary experiment database."""
+
+    @classmethod
+    def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        from uav_platform.api.database import Database, db
+        import main
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.Database, cls.db, cls.original = Database, db, db.path
+        db.path = os.path.join(cls.folder.name, "experiments.json")
+        Database(db.path)
+        cls.client = TestClient(main.app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.db.path = cls.original
+        cls.folder.cleanup()
+
+    @staticmethod
+    def _start(socket, config, **extra):
+        """The message the interface sends when a mission starts."""
+        socket.send_json({"action": "start", "compare": True, "continuous": True,
+                          "time_scale": 4, "config": config, **extra})
+
+    def _until(self, socket, kind, limit=400):
+        for _ in range(limit):
+            message = socket.receive_json()
+            if message["type"] == kind:
+                return message
+            if message["type"] in ("error", "completed"):
+                self.fail(f"got {message['type']} while waiting for {kind}")
+        self.fail(f"no {kind} message arrived")
+
+    def test_interface_and_its_modules_are_served(self):
+        for route in ("/", "/dual-arena"):
+            page = self.client.get(route)
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("AERO-SWARM", page.text)
+        script = self.client.get("/static/js/main.js")
+        self.assertEqual(script.status_code, 200)
+        self.assertIn("javascript", script.headers["content-type"])
+
+    def test_world_endpoint_validates_its_input(self):
+        self.assertEqual(self.client.get("/api/simulation/world?seed=5&n_uavs=10").json()["seed"], 5)
+        self.assertEqual(self.client.get("/api/simulation/world?n_uavs=500").status_code, 422)
+
+    def test_custom_parameters_are_stored_as_custom(self):
+        """A hand-edited swarm B must never be filed under the tuned statistics."""
+        params = dict(TUNED_PARAMS, safety_margin_m=4.0)
+        with self.client.websocket_connect("/ws/simulation") as socket:
+            self._start(socket, {"seed": 9, "n_uavs": 5, "n_pois": 4, "duration_s": 10}, tuned_params=params)
+            world = self._until(socket, "world")
+            self.assertEqual(world["config_names"], {"baseline": "baseline", "tuned": "custom"})
+            frame = self._until(socket, "frame")["frame"]
+            self.assertEqual(len(frame["baseline"]["uavs"]), 5)
+            socket.send_json({"action": "stop"})
+            done = self._until(socket, "completed")
+        stored = self.db.get_experiment(done["tuned_experiment_id"])
+        self.assertEqual(stored["config_name"], "custom")
+        self.assertEqual(stored["params"]["safety_margin_m"], 4.0)
+        self.assertEqual(self.db.get_experiment(done["baseline_experiment_id"])["config_name"], "baseline")
+
+    def test_invalid_settings_are_answered_and_the_socket_survives(self):
+        with self.client.websocket_connect("/ws/simulation") as socket:
+            self._start(socket, {"n_uavs": 9000})
+            self.assertIn("Invalid", self._until(socket, "error")["message"])
+            self._start(socket, {"seed": 1, "n_uavs": 5, "duration_s": 10})
+            self._until(socket, "frame")
+            socket.send_json({"action": "stop"})
+            self._until(socket, "completed")
+
+    def test_simultaneous_saves_lose_nothing(self):
+        store = self.Database(os.path.join(self.folder.name, "concurrent.json"))
+        record = {"config_name": "tuned", "params": {}, "stress": {}, "n_uavs": 5, "seed": 1,
+                  "status": "completed", "duration_s": 10, "metrics": {}}
+        threads = [threading.Thread(target=lambda: [store.save_experiment(dict(record)) for _ in range(5)])
+                   for _ in range(8)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join()
+        self.assertEqual(len(store.list_experiments(limit=1000)), 40)
+
 
 if __name__ == "__main__":
     unittest.main()

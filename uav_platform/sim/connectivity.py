@@ -60,6 +60,8 @@ class ConnectivityGraph:
         # outaged UAVs
         self._outaged: Set[int] = set()
         self._terrain = Terrain()
+        # Nodes reachable from the GCS; rebuilt lazily after each change.
+        self._reachable: Optional[Set[int]] = None
 
     # ------------------------------------------------------------------
     # Update
@@ -78,6 +80,7 @@ class ConnectivityGraph:
         Uses distance + line-of-sight. Respects k-mesh vs broadcast mode.
         Incorporates extra_packet_loss stress testing into link delivery and outage.
         """
+        self._reachable = None
         self._adj = {self.GCS_ID: []}
         for s in states:
             self._adj[s.uav_id] = []
@@ -182,10 +185,8 @@ class ConnectivityGraph:
         uav_nodes = [nid for nid in self._adj if nid != self.GCS_ID]
         if not uav_nodes:
             return 1.0
-        reachable = sum(
-            1 for nid in uav_nodes if self.get_route(self.GCS_ID, nid) is not None
-        )
-        return reachable / len(uav_nodes)
+        connected = self._gcs_reachable()
+        return sum(1 for nid in uav_nodes if nid in connected) / len(uav_nodes)
 
     def avg_latency_ms(self) -> float:
         """Mean end-to-end latency (ms) from each UAV to GCS via shortest path."""
@@ -230,6 +231,7 @@ class ConnectivityGraph:
     def simulate_outage(self, uav_id: int) -> None:
         """Drop all links for *uav_id* (simulates radio failure)."""
         self._outaged.add(uav_id)
+        self._reachable = None
         for link in self._links.values():
             if link.uav_a == uav_id or link.uav_b == uav_id:
                 link.active = False
@@ -285,8 +287,25 @@ class ConnectivityGraph:
         """Return list of all unique communication links."""
         return list(self._links.values())
 
+    def _gcs_reachable(self) -> Set[int]:
+        """Set of node IDs with an active multi-hop path to the GCS."""
+        if self._reachable is None:
+            visited: Set[int] = {self.GCS_ID}
+            queue: deque[int] = deque([self.GCS_ID])
+            while queue:
+                current = queue.popleft()
+                for link in self._adj.get(current, []):
+                    if not link.active:
+                        continue
+                    peer = link.uav_b if link.uav_a == current else link.uav_a
+                    if peer not in visited:
+                        visited.add(peer)
+                        queue.append(peer)
+            self._reachable = visited
+        return self._reachable
+
     def is_connected_to_gcs(self, uav_id: int) -> bool:
-        return self.get_route(uav_id, self.GCS_ID) is not None
+        return uav_id in self._gcs_reachable()
 
     def link_between(self, a: int, b: int) -> Optional[CommLink]:
         key = (min(a, b), max(a, b))

@@ -11,7 +11,8 @@ from uav_platform.api.database import db
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data")
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+DATA_DIR = os.path.join(PROJECT_ROOT, "data")
 BENCHMARK_FILE = os.path.join(DATA_DIR, "benchmark_summary.json")
 
 def _load_benchmark():
